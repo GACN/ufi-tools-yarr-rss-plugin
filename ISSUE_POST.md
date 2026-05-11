@@ -22,7 +22,6 @@
 
 仓库地址：
 
-REPO_URL_PLACEHOLDER
+https://github.com/GACN/ufi-tools-yarr-rss-plugin
 
 直接下载 `Yarr本地RSS插件.txt`，在 UFI-TOOLS 后台导入 TXT 插件就可以用。
-
