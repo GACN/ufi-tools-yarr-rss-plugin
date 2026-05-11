@@ -1,5 +1,3 @@
-标题：分享一个轻量本地 RSS 插件：Yarr 本地 RSS 阅读器
-
 大家好，我做了一个 UFI-TOOLS 用的本地 RSS 阅读器插件，主要是给随身 WiFi 上轻量跑 RSS 服务用。
 
 这个插件是我用 Codex 辅助开发的。之前试过 FreshRSS，但是在我的设备环境里 PHP session/cookie 一直不稳定，所以换成了更轻的 yarr。yarr 是单文件 Go 程序，SQLite 存储，不需要 PHP、MySQL 这些环境。
@@ -23,5 +21,9 @@
 仓库地址：
 
 https://github.com/GACN/ufi-tools-yarr-rss-plugin
+
+Release 下载：
+
+https://github.com/GACN/ufi-tools-yarr-rss-plugin/releases/tag/v1.0.0
 
 直接下载 `Yarr本地RSS插件.txt`，在 UFI-TOOLS 后台导入 TXT 插件就可以用。
