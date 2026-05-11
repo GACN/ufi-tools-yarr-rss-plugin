@@ -1,0 +1,423 @@
+<!-- [KANO_PLUGIN_START] Yarr本地RSS插件.txt -->
+<script>
+(async () => {
+  const ROOT = '/data/yarr';
+  const SERVICE = ROOT + '/service.sh';
+  const INSTALLER = ROOT + '/install.sh';
+  const INSTALL_LOG = ROOT + '/install.log';
+  const RUN_LOG = ROOT + '/yarr.log';
+  const BOOT_SH = '/sdcard/ufi_tools_boot.sh';
+  const BOOT_BEGIN = '#YARR_RSS_BOOT_BEGIN#';
+  const BOOT_END = '#YARR_RSS_BOOT_END#';
+  const PORT = '8090';
+  const OPML = '/storage/emulated/0/Download/feeds_2026-05-09.opml.xml';
+  const OPML_ALT = '/sdcard/Download/feeds_2026-05-09.opml.xml';
+  const TIMEOUT_SHORT = 30000;
+  const TIMEOUT_MID = 60000;
+  const TIMEOUT_LONG = 120000;
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  const html = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  function toast(s, c, t) { try { createToast(String(s), c || '', t || 3500); } catch (e) {} }
+  async function run(cmd, timeout) {
+    try {
+      const r = await runShellWithRoot(cmd, timeout || TIMEOUT_SHORT);
+      return { ok: !!(r && r.success), text: String((r && (r.content || r.result)) || '') };
+    } catch (e) {
+      const msg = String((e && (e.message || e.name)) || e);
+      if (/abort|aborted|signal|timeout/i.test(msg)) {
+        return { ok: false, text: '请求超时或被后台中断：请确认已用高级密码登录，或稍后再点日志查看后台进度。原始错误：' + msg };
+      }
+      return { ok: false, text: msg };
+    }
+  }
+  async function rootOk() {
+    const r = await run('whoami', TIMEOUT_SHORT);
+    return r.ok && /root/.test(r.text);
+  }
+  function logBox(id, text) {
+    let el = document.querySelector('#' + id);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = id;
+      el.className = 'toastkano';
+      el.style.cssText = 'padding:10px;overflow:hidden;font-size:13px;width:90vw;max-width:820px;position:relative;color:var(--dark-text-color);background:var(--dark-card-bg);box-shadow:0 0 10px rgba(135,207,235,.24);font-weight:bold;backdrop-filter:blur(10px);border-radius:6px;';
+      (document.querySelector('#toastContainer') || document.body).appendChild(el);
+    }
+    el.innerHTML = '<pre style="white-space:pre-wrap;pointer-events:all;max-height:65vh;overflow:auto;">' + html(text) + '</pre>';
+    return el;
+  }
+  async function upload(name, content, dest) {
+    try {
+      const fd = new FormData();
+      fd.append('file', new File([content], name, { type: 'text/plain' }));
+      const resp = await fetch(`${KANO_baseURL}/upload_img`, { method: 'POST', headers: common_headers, body: fd });
+      const raw = await resp.text();
+      let up = {};
+      try { up = raw ? JSON.parse(raw) : {}; } catch (e) { up = {}; }
+      if (!up.url) return false;
+      const tmp = `/data/data/com.minikano.f50_sms/files${up.url}`;
+      return (await run(`mkdir -p ${q(ROOT)} && mv ${q(tmp)} ${q(dest)} && chmod 755 ${q(dest)}`, TIMEOUT_MID)).ok;
+    } catch (e) { return false; }
+  }
+
+  const SERVICE_TEXT = `#!/system/bin/sh
+ROOT=/data/yarr
+BIN=$ROOT/yarr
+DB=$ROOT/storage.db
+PID=$ROOT/yarr.pid
+PORT_FILE=$ROOT/port
+RUN_LOG=$ROOT/yarr.log
+SERVICE_LOG=$ROOT/service.log
+IMPORT_MARK=$ROOT/opml.imported
+DEFAULT_PORT=8090
+REFRESH_MIN=60
+OPML1=/storage/emulated/0/Download/feeds_2026-05-09.opml.xml
+OPML2=/sdcard/Download/feeds_2026-05-09.opml.xml
+SCRIPT_VERSION=2026-05-11-yarr-rss
+log(){ mkdir -p "$ROOT"; echo "[$(date '+%F %T' 2>/dev/null)] $*" >> "$SERVICE_LOG"; }
+port(){ p=$(cat "$PORT_FILE" 2>/dev/null | tr -dc 0-9 | head -c 5); [ -n "$p" ] && echo "$p" || echo "$DEFAULT_PORT"; }
+curlbin(){
+  if [ -x /data/data/com.minikano.f50_sms/files/curl ]; then echo /data/data/com.minikano.f50_sms/files/curl; return 0; fi
+  if command -v curl >/dev/null 2>&1; then command -v curl; return 0; fi
+  return 1
+}
+opml_file(){
+  [ -f "$OPML1" ] && { echo "$OPML1"; return 0; }
+  [ -f "$OPML2" ] && { echo "$OPML2"; return 0; }
+  return 1
+}
+installed(){ [ -x "$BIN" ]; }
+running(){ [ -f "$PID" ] && pid=$(cat "$PID" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" >/dev/null 2>&1; }
+wait_http(){
+  p=$(port); c=$(curlbin) || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    "$c" -fsS "http://127.0.0.1:$p/api/status" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+set_refresh(){
+  p=$(port); c=$(curlbin) || { log "curl not found, skip refresh setting"; return 1; }
+  "$c" -fsS -X PUT -H "Content-Type: application/json" -H "x-requested-by: yarr" --data '{"refresh_rate":60}' "http://127.0.0.1:$p/api/settings" >/dev/null 2>&1 && return 0
+  log "set refresh_rate failed"
+  return 1
+}
+refresh_now(){
+  p=$(port); c=$(curlbin) || return 1
+  "$c" -fsS -X POST -H "x-requested-by: yarr" "http://127.0.0.1:$p/api/feeds/refresh" >/dev/null 2>&1
+}
+start(){
+  mkdir -p "$ROOT"
+  installed || { echo "Yarr 未安装，请先点安装"; return 1; }
+  chmod 755 "$BIN" 2>/dev/null || true
+  if running; then echo "Yarr 已在运行：http://192.168.0.1:$(port)/"; return 0; fi
+  p=$(port)
+  log "start yarr port=$p db=$DB"
+  nohup "$BIN" -addr "0.0.0.0:$p" -db "$DB" -log-file "$RUN_LOG" >> "$SERVICE_LOG" 2>&1 &
+  echo $! > "$PID"
+  sleep 2
+  if running; then
+    wait_http && set_refresh && import_opml auto >/dev/null 2>&1
+    echo "Yarr 启动成功：http://192.168.0.1:$p/"
+    return 0
+  fi
+  echo "Yarr 启动失败，请查看日志"; return 1
+}
+stop(){
+  log "stop"
+  if running; then kill "$(cat "$PID" 2>/dev/null)" >/dev/null 2>&1; sleep 1; fi
+  if running; then kill -9 "$(cat "$PID" 2>/dev/null)" >/dev/null 2>&1; fi
+  rm -f "$PID"
+  echo "Yarr 已停止"
+}
+import_opml(){
+  mode="$1"
+  if [ "$mode" = force ]; then rm -f "$IMPORT_MARK"; fi
+  if [ -f "$IMPORT_MARK" ] && [ "$mode" != force ]; then
+    echo "OPML 已导入过：$(cat "$IMPORT_MARK" 2>/dev/null)"
+    return 0
+  fi
+  installed || { echo "Yarr 未安装"; return 1; }
+  running || start >/dev/null 2>&1 || { echo "Yarr 未运行"; return 1; }
+  wait_http || { echo "Yarr 面板未就绪"; return 1; }
+  f=$(opml_file) || { echo "找不到 OPML：$OPML1 或 $OPML2"; return 1; }
+  c=$(curlbin) || { echo "找不到 curl，无法自动导入 OPML；请进入面板手动导入"; return 1; }
+  p=$(port)
+  log "import opml $f"
+  code=$("$c" -sS -o "$ROOT/opml_import.response" -w "%{http_code}" -F "opml=@$f" "http://127.0.0.1:$p/opml/import" 2>>"$SERVICE_LOG")
+  if [ "$code" = 200 ]; then
+    echo "$(date '+%F %T' 2>/dev/null) $f" > "$IMPORT_MARK"
+    set_refresh >/dev/null 2>&1 || true
+    refresh_now >/dev/null 2>&1 || true
+    echo "OPML 导入成功，已设置每 60 分钟自动刷新"
+    return 0
+  fi
+  echo "OPML 导入失败，HTTP $code"; cat "$ROOT/opml_import.response" 2>/dev/null
+  return 1
+}
+status(){
+  p=$(port)
+  if running; then state=运行中; else state=未运行; fi
+  if installed; then inst=已安装; else inst=未安装; fi
+  if [ -f "$IMPORT_MARK" ]; then imp=已导入; else imp=未导入; fi
+  echo "$inst / $state / OPML:$imp / 面板:http://192.168.0.1:$p/"
+}
+case "$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  import) mode="$2"; [ -n "$mode" ] || mode=normal; import_opml "$mode" ;;
+  status) status ;;
+  *) echo "用法: $0 start|stop|restart|import [force]|status" ;;
+esac
+`;
+
+  const INSTALL_TEXT = `#!/system/bin/sh
+ROOT=/data/yarr
+BIN=$ROOT/yarr
+SERVICE=$ROOT/service.sh
+LOG=$ROOT/install.log
+DL=$ROOT/downloads
+TMP=$ROOT/tmp_extract
+ZIP=$DL/yarr.zip
+URL_ARM64=https://github.com/nkanaev/yarr/releases/download/v2.6/yarr_linux_arm64.zip
+URL_ARMV7=https://github.com/nkanaev/yarr/releases/download/v2.6/yarr_linux_armv7.zip
+log(){ mkdir -p "$ROOT"; echo "[$(date '+%F %T' 2>/dev/null)] $*" | tee -a "$LOG"; }
+fail(){ log "YARR_INSTALL_FAILED: $*"; exit 1; }
+fetchf(){
+  url="$1"; out="$2"; rm -f "$out"
+  if [ -x /data/data/com.minikano.f50_sms/files/curl ]; then /data/data/com.minikano.f50_sms/files/curl -L "$url" -o "$out" --connect-timeout 20 --retry 3 >> "$LOG" 2>&1
+  elif command -v curl >/dev/null 2>&1; then curl -L "$url" -o "$out" --connect-timeout 20 --retry 3 >> "$LOG" 2>&1
+  elif command -v wget >/dev/null 2>&1; then wget -O "$out" "$url" >> "$LOG" 2>&1
+  elif command -v busybox >/dev/null 2>&1; then busybox wget -O "$out" "$url" >> "$LOG" 2>&1
+  else return 1; fi
+  [ -s "$out" ]
+}
+unzipf(){
+  z="$1"; dir="$2"; rm -rf "$dir"; mkdir -p "$dir" || return 1
+  if command -v unzip >/dev/null 2>&1; then unzip -o "$z" -d "$dir" >> "$LOG" 2>&1
+  elif command -v busybox >/dev/null 2>&1; then busybox unzip -o "$z" -d "$dir" >> "$LOG" 2>&1
+  else return 1; fi
+}
+mkdir -p "$ROOT" "$DL" || fail "无法创建目录 $ROOT"
+: > "$LOG"
+arch=$(uname -m 2>/dev/null)
+case "$arch" in
+  aarch64|arm64) url=$URL_ARM64 ;;
+  armv7*|armv8l|arm) url=$URL_ARMV7 ;;
+  *) url=$URL_ARM64 ;;
+esac
+log "[1/4] 下载 yarr for $arch: $url"
+fetchf "$url" "$ZIP" || fail "下载失败，请检查路由器能否访问 GitHub"
+log "[2/4] 解压 yarr"
+unzipf "$ZIP" "$TMP" || fail "解压失败，系统缺少 unzip/busybox unzip"
+found=$(find "$TMP" -type f -name yarr | head -n 1)
+[ -n "$found" ] || fail "压缩包里找不到 yarr"
+cp "$found" "$BIN" || fail "复制 yarr 失败"
+chmod 755 "$BIN" "$SERVICE" 2>/dev/null || true
+log "[3/4] 校验 yarr"
+"$BIN" -h >> "$LOG" 2>&1 || fail "yarr 无法运行，可能 CPU 架构不匹配"
+[ -f "$ROOT/port" ] || echo 8090 > "$ROOT/port"
+log "[4/4] 启动并导入 OPML"
+sh "$SERVICE" start >> "$LOG" 2>&1 || fail "启动失败"
+sh "$SERVICE" import >> "$LOG" 2>&1 || true
+log "YARR_INSTALL_DONE"
+`;
+
+  async function ensureScripts() {
+    if (!await rootOk()) { toast('请先登录并启用高级功能', 'red'); return false; }
+    const a = await upload('yarr_service.sh', SERVICE_TEXT, SERVICE);
+    const b = await upload('yarr_install.sh', INSTALL_TEXT, INSTALLER);
+    if (!a || !b) { toast('脚本上传失败，请确认已登录后台', 'red'); return false; }
+    return true;
+  }
+  async function requireInstalled() {
+    if (!await ensureScripts()) return false;
+    const r = await run(`[ -x ${q(ROOT + '/yarr')} ] && [ -f ${q(SERVICE)} ] && sh ${q(SERVICE)} status || echo 未安装`, TIMEOUT_SHORT);
+    if (/请求超时|后台中断|Unauthorized|401|aborted|signal/i.test(r.text)) {
+      toast('高级后台未登录或命令超时，请先登录后再操作；如果正在安装，点日志看进度。', 'red', 7000);
+      return false;
+    }
+    if (r.ok && !/未安装/.test(r.text)) return true;
+    toast('Yarr 未安装，请先点安装/修复', 'red');
+    return false;
+  }
+  async function status() {
+    const el = document.querySelector('#yarr_status');
+    if (!el) return;
+    const r = await run(`[ -f ${q(SERVICE)} ] && sh ${q(SERVICE)} status || echo 未安装`, TIMEOUT_SHORT);
+    const text = String(r.text || '未安装');
+    if (/运行中/.test(text)) el.textContent = 'Yarr本地RSS运行中';
+    else if (/已安装/.test(text)) el.textContent = 'Yarr本地RSS未运行';
+    else el.textContent = 'Yarr本地RSS未安装';
+  }
+  async function install() {
+    if (!await ensureScripts()) return;
+    toast('开始安装 Yarr，日志会持续刷新');
+    const launcher = await run(`nohup sh ${q(INSTALLER)} > ${q(INSTALL_LOG)} 2>&1 &`, TIMEOUT_MID);
+    if (!launcher.ok) toast(launcher.text || '安装命令提交超时，稍后点日志确认进度', 'red', 7000);
+    let done = false;
+    for (let i = 0; i < 360; i++) {
+      const r = await run(`tail -n 120 ${q(INSTALL_LOG)} 2>/dev/null || echo 等待日志中`, TIMEOUT_SHORT);
+      logBox('yarr_install_log', r.text);
+      if (r.text.includes('YARR_INSTALL_DONE')) { done = true; toast('Yarr 安装完成，正在打开面板', 'green'); await status(); break; }
+      if (r.text.includes('YARR_INSTALL_FAILED')) { toast('安装失败，请看日志', 'red', 6000); break; }
+      await wait(1000);
+    }
+    if (!done) toast('安装仍在后台进行，可点日志查看进度');
+    await paintBoot();
+    await status();
+  }
+  async function start() {
+    if (!await requireInstalled()) return;
+    const r = await run(`sh ${q(SERVICE)} start`, TIMEOUT_LONG);
+    toast((r.text || 'Yarr 已启动').replace(/\n/g, '<br>'), (r.ok || /成功|已在运行/.test(r.text)) ? 'green' : 'red', 6000);
+    await status();
+  }
+  async function panelUrl() {
+    const cur = await run(`cat ${q(ROOT + '/port')} 2>/dev/null || echo ${PORT}`, TIMEOUT_SHORT);
+    const p = String(cur.text || PORT).replace(/[^0-9]/g, '') || PORT;
+    const host = location.hostname || '192.168.0.1';
+    return 'http://' + host + ':' + p + '/';
+  }
+  async function openPanel() {
+    const popup = window.open('about:blank', '_blank');
+    if (!await requireInstalled()) { if (popup) popup.close(); return; }
+    const r = await run(`sh ${q(SERVICE)} start`, TIMEOUT_LONG);
+    const url = await panelUrl();
+    if (popup) popup.location.href = url;
+    else window.location.href = url;
+    toast('正在打开 Yarr 面板：' + url, (r.ok || /成功|已在运行/.test(r.text)) ? 'green' : 'red', 6000);
+    await status();
+  }
+  async function stop() {
+    if (!await requireInstalled()) return;
+    const r = await run(`sh ${q(SERVICE)} stop`, TIMEOUT_SHORT);
+    toast(r.text || 'Yarr 已停止', r.ok ? 'green' : 'red');
+    await status();
+  }
+  async function restart() {
+    if (!await requireInstalled()) return;
+    const r = await run(`sh ${q(SERVICE)} restart`, TIMEOUT_LONG);
+    toast((r.text || 'Yarr 已重启').replace(/\n/g, '<br>'), r.ok ? 'green' : 'red', 6000);
+    await status();
+  }
+  async function importOpml() {
+    if (!await requireInstalled()) return;
+    const r = await run(`sh ${q(SERVICE)} import`, TIMEOUT_LONG);
+    toast((r.text || 'OPML 导入完成').replace(/\n/g, '<br>'), r.ok ? 'green' : 'red', 7000);
+    await status();
+  }
+  async function logs() {
+    const r = await run(`echo "===== install.log ====="; tail -n 120 ${q(INSTALL_LOG)} 2>/dev/null; echo; echo "===== yarr.log ====="; tail -n 120 ${q(RUN_LOG)} 2>/dev/null; echo; echo "===== service.log ====="; tail -n 100 ${q(ROOT + '/service.log')} 2>/dev/null; echo; echo "===== import.response ====="; cat ${q(ROOT + '/opml_import.response')} 2>/dev/null`, TIMEOUT_SHORT);
+    if (typeof showDialog === 'function') showDialog('<pre style="white-space:pre-wrap;text-align:left;">' + html(r.text) + '</pre>', 'Yarr 日志');
+    else logBox('yarr_log', r.text);
+  }
+  async function boot() {
+    if (!await requireInstalled()) return;
+    const h = await run(`grep -F ${q(BOOT_BEGIN)} ${q(BOOT_SH)} >/dev/null 2>&1; echo $?`, TIMEOUT_SHORT);
+    if (String(h.text).trim().endsWith('0')) {
+      toast('开机自启已开启', 'green');
+    } else {
+      const block = `${BOOT_BEGIN}\nsh ${SERVICE} start\n${BOOT_END}\n`;
+      await run(`mkdir -p /sdcard; [ -f ${q(BOOT_SH)} ] || touch ${q(BOOT_SH)}; sed -i '/${BOOT_BEGIN}/,/${BOOT_END}/d' ${q(BOOT_SH)} 2>/dev/null || true; printf %s ${q(block)} >> ${q(BOOT_SH)}`, TIMEOUT_MID);
+      toast('已开启开机自启', 'green');
+    }
+    await paintBoot();
+  }
+  async function bootEnabled() {
+    const h = await run(`grep -F ${q(BOOT_BEGIN)} ${q(BOOT_SH)} >/dev/null 2>&1; echo $?`, TIMEOUT_SHORT);
+    return String(h.text).trim().endsWith('0');
+  }
+  async function paintBoot() {
+    const b = document.querySelector('#yarr_boot_btn');
+    if (!b) return;
+    const on = await bootEnabled();
+    b.textContent = on ? '已开启开机自启' : '开机自启';
+    b.style.background = on ? 'var(--dark-btn-color-active)' : '';
+  }
+  async function config() {
+    const cur = await run(`cat ${q(ROOT + '/port')} 2>/dev/null || echo ${PORT}`, TIMEOUT_SHORT);
+    const p = prompt('Yarr 端口', String(cur.text || PORT).replace(/[^0-9]/g, '') || PORT);
+    if (p == null) return;
+    if (!/^[0-9]{2,5}$/.test(p)) return toast('端口格式不正确', 'red');
+    await run(`mkdir -p ${q(ROOT)}; echo ${q(p)} > ${q(ROOT + '/port')}`, TIMEOUT_SHORT);
+    toast('端口已保存，重启后生效：http://192.168.0.1:' + p + '/', 'green', 6000);
+  }
+  async function uninstall() {
+    if (!await rootOk()) return toast('请先登录并启用高级功能', 'red');
+    const k = 'yarr_uninstall_clicks';
+    const n = Number(sessionStorage.getItem(k) || '0') + 1;
+    sessionStorage.setItem(k, String(n));
+    if (n < 3) return toast('再点 ' + (3 - n) + ' 次卸载 Yarr', 'red');
+    sessionStorage.removeItem(k);
+    const r = await run(`[ -f ${q(SERVICE)} ] && sh ${q(SERVICE)} stop || true; sed -i '/${BOOT_BEGIN}/,/${BOOT_END}/d' ${q(BOOT_SH)} 2>/dev/null || true; rm -rf ${q(ROOT)}; echo Yarr 已卸载`, TIMEOUT_MID);
+    toast(r.text || 'Yarr 已卸载', r.ok ? 'green' : 'red');
+    await status();
+  }
+  function btn(parent, text, fn) {
+    const b = document.createElement('button');
+    b.classList.add('btn');
+    b.textContent = text;
+    b.onclick = async () => { if (b.dataset.busy === '1') return; b.dataset.busy = '1'; try { await fn(); } finally { b.dataset.busy = '0'; } };
+    parent.appendChild(b);
+    return b;
+  }
+  while (!document.querySelector('.functions-container') && !document.querySelector('.actions-buttons')) await wait(150);
+  const box = document.createElement('div');
+  box.id = 'yarr_IFRAME_KANO';
+  box.style.cssText = 'width:100%;margin-top:10px;';
+  box.innerHTML = `
+    <div class="title" style="margin:6px 0;">
+      <strong id="yarr_status">Yarr本地RSS检测中</strong>
+      <div style="display:inline-block;" id="collapse_yarr_btn"></div>
+    </div>
+    <div class="collapse" id="collapse_yarr" data-name="close" style="height:0px;overflow:hidden;">
+      <div class="collapse_box">
+        <div id="yarr_action_box" style="margin-bottom:8px;display:flex;gap:10px;flex-wrap:wrap"></div>
+      </div>
+    </div>`;
+  const anchor = document.querySelector('.functions-container');
+  if (anchor) anchor.insertAdjacentElement('afterend', box);
+  else document.querySelector('.actions-buttons').appendChild(box);
+  const panel = document.querySelector('#yarr_action_box');
+  btn(panel, '安装/修复Yarr', install);
+  btn(panel, '配置Yarr', config);
+  btn(panel, '打开面板', openPanel);
+  btn(panel, '启动Yarr', start);
+  btn(panel, '停止Yarr', stop);
+  btn(panel, '重启Yarr', restart);
+  btn(panel, '导入OPML', importOpml);
+  const bootButton = btn(panel, '开机自启', boot);
+  bootButton.id = 'yarr_boot_btn';
+  btn(panel, 'Yarr日志', logs);
+  btn(panel, '卸载Yarr', uninstall);
+  if (typeof collapseGen === 'function') {
+    collapseGen('#collapse_yarr_btn', '#collapse_yarr', '#collapse_yarr', async () => {
+      await status();
+      await paintBoot();
+    });
+  } else {
+    const toggle = document.createElement('button');
+    toggle.classList.add('btn');
+    toggle.textContent = '展开';
+    document.querySelector('#collapse_yarr_btn').appendChild(toggle);
+    toggle.onclick = async () => {
+      const c = document.querySelector('#collapse_yarr');
+      const open = c.style.height === 'auto';
+      c.style.height = open ? '0px' : 'auto';
+      toggle.textContent = open ? '展开' : '收起';
+      await status();
+      await paintBoot();
+    };
+  }
+  if (localStorage.getItem('#collapse_yarr') === 'open') {
+    await status();
+    await paintBoot();
+  }
+  await status();
+  await paintBoot();
+})();
+</script>
+<!-- [KANO_PLUGIN_END] Yarr本地RSS插件.txt -->
